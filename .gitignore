@@ -11,8 +11,9 @@ test.R
 # LaTeX / report (excluded from GitHub)
 Report/
 
-# Markdown sources / assignment / slides
+# Markdown sources / assignment / slides (keep README)
 *.md
+!README.md
 src/
 
 # OS / editor
