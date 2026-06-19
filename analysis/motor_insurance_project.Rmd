@@ -1,0 +1,1175 @@
+---
+title: "Motor Vehicle Insurance Portfolio — Coding Assignment"
+subtitle: "Non-Life Insurance, Spring 2026"
+author: "Pascal Schramm"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+    fig_width: 8
+    fig_height: 5
+    keep_md: true
+---
+
+```{r setup, include=FALSE}
+library(here)
+here::i_am("analysis/motor_insurance_project.Rmd")
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.path = "../Report/figures/",
+  fig.width = 8,
+  fig.height = 5,
+  cache = TRUE
+)
+fig_dir     <- here("Report", "figures")
+data_path   <- here("data", "Motor vehicle insurance data.csv")
+results_dir <- here("Report")
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Introduction
+
+This report analyses a motor vehicle insurance portfolio from a Spanish
+non-life insurer (Nov 2015 – Dec 2018). The dataset contains 105 555
+policy-year observations and 30 variables (Segura-Gisbert et al., 2025).
+
+**Objectives:** EDA, Poisson GLM (frequency) with exposure offset, Gamma GLM
+(severity), tree-based models (`rpart` + XGBoost), and model comparison via
+deviance drop, loss ratio, Gini index, and train/test calibration.
+
+# Data Loading and Preparation
+
+```{r packages}
+library(ggplot2)
+library(dplyr)
+library(broom)
+library(here)
+library(xgboost)
+```
+
+```{r load-data}
+dat <- read.csv(data_path, sep = ";", stringsAsFactors = FALSE)
+dim(dat)
+```
+
+```{r parse-dates}
+# Parse date strings (DD/MM/YYYY) into Date objects
+date_cols <- c("Date_start_contract", "Date_last_renewal",
+               "Date_next_renewal", "Date_birth",
+               "Date_driving_licence", "Date_lapse")
+
+for (col in date_cols) {
+  dat[[col]] <- as.Date(dat[[col]], format = "%d/%m/%Y")
+}
+
+# Driver age and driving experience at last renewal (in years)
+dat$Age <- as.numeric(
+  difftime(dat$Date_last_renewal, dat$Date_birth, units = "days")
+) / 365.25
+
+dat$Driving_experience <- as.numeric(
+  difftime(dat$Date_last_renewal, dat$Date_driving_licence, units = "days")
+) / 365.25
+```
+
+```{r factors}
+# Recode categorical variables to labelled factors (per dataset paper)
+dat$Type_risk <- factor(dat$Type_risk,
+                        levels = c(1, 2, 3, 4),
+                        labels = c("Motorbike", "Van",
+                                   "Passenger car", "Agricultural"))
+
+dat$Area <- factor(dat$Area, levels = c(0, 1),
+                   labels = c("Rural", "Urban"))
+
+dat$Distribution_channel <- factor(dat$Distribution_channel,
+                                   levels = c(0, 1),
+                                   labels = c("Agent", "Broker"))
+
+dat$Payment <- factor(dat$Payment, levels = c(0, 1),
+                      labels = c("Annual", "Half-yearly"))
+
+dat$Second_driver <- factor(dat$Second_driver, levels = c(0, 1),
+                            labels = c("No", "Yes"))
+
+dat$Type_fuel <- factor(dat$Type_fuel, levels = c("P", "D"),
+                        labels = c("Petrol", "Diesel"))
+
+dat$Lapse <- factor(dat$Lapse, levels = c(0, 1), labels = c("No", "Yes"))
+```
+
+```{r missingness}
+# Missing-value overview (e.g. Type_fuel ~1.7% NA)
+miss_tbl <- data.frame(
+  Variable = names(dat),
+  N_missing = sapply(dat, function(x) sum(is.na(x))),
+  Pct_missing = round(sapply(dat, function(x) mean(is.na(x))) * 100, 2)
+)
+miss_tbl[miss_tbl$N_missing > 0, ]
+```
+
+```{r eda-missingness-bar, fig.cap="Missing values by variable."}
+miss_plot <- miss_tbl[miss_tbl$N_missing > 0, ]
+ggplot(miss_plot, aes(x = reorder(Variable, Pct_missing), y = Pct_missing)) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  labs(x = "", y = "Missing (%)") + theme_minimal()
+```
+
+```{r severity-var}
+# Severity = average cost per claim; defined only when N_claims_year > 0
+dat$Severity <- ifelse(dat$N_claims_year > 0,
+                       dat$Cost_claims_year / dat$N_claims_year, NA)
+```
+
+## Exposure to risk
+
+Not every policy is covered for a full policy year: contracts may lapse
+mid-term or start part-way through the observation window. Following
+Antonio (NLI GLM slides), let $d_i$ denote the exposure (in years) for
+policy $i$ and $N_i$ the claim count in that period. The Poisson model is
+then $\mathbb{E}(N_i) = d_i \exp(\mathbf{x}_i^\top \boldsymbol{\beta})$, which
+in a GLM is implemented as `offset(log(Exposure))` — exposure enters the
+linear predictor on the log scale but is **not** estimated as a regression
+coefficient.
+
+```{r exposure}
+# Exposure d_i: years on risk from last renewal to min(next renewal, lapse)
+lapse_or_end <- dat$Date_lapse
+lapse_or_end[is.na(lapse_or_end)] <- dat$Date_next_renewal[is.na(lapse_or_end)]
+end_date <- pmin(dat$Date_next_renewal, lapse_or_end)
+dat$Exposure <- as.numeric(
+  difftime(end_date, dat$Date_last_renewal, units = "days")
+) / 365.25
+dat$Exposure <- pmin(pmax(dat$Exposure, 1 / 365.25), 1)
+
+cat("Exposure summary (years):\n")
+print(summary(dat$Exposure))
+cat("Share with Exposure < 1:",
+    round(mean(dat$Exposure < 1) * 100, 2), "%\n")
+```
+
+```{r eda-exposure-hist, fig.cap="Exposure distribution (years on risk)."}
+ggplot(dat, aes(x = Exposure)) +
+  geom_histogram(binwidth = 0.05, fill = "steelblue", colour = "white") +
+  labs(x = "Exposure (years)", y = "Count") + theme_minimal()
+```
+
+Partial-year policies (`Exposure < 1`) arise from mid-term lapses or contracts
+starting part-way through the observation window; the frequency GLM accounts
+for this via `offset(log(Exposure))`.
+
+```{r response-summary}
+# Summary statistics for frequency and severity responses
+cat("Proportion with >= 1 claim:",
+    round(mean(dat$N_claims_year > 0) * 100, 2), "%\n")
+cat("Mean claim count:", round(mean(dat$N_claims_year), 4), "\n")
+cat("Mean severity (given claim):",
+    round(mean(dat$Severity, na.rm = TRUE), 2), "EUR\n")
+```
+
+# Exploratory Data Analysis
+
+```{r eda-type-risk, fig.cap="Vehicle type distribution."}
+# EDA: portfolio composition by vehicle type
+ggplot(dat, aes(x = Type_risk, fill = Type_risk)) +
+  geom_bar() +
+  labs(x = "Vehicle type", y = "Count") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r eda-freq-dist, fig.cap="Claim frequency distribution."}
+# EDA: claim count distribution — heavy mass at zero (motivates Poisson GLM)
+freq_tbl <- as.data.frame(table(dat$N_claims_year))
+names(freq_tbl) <- c("N_claims", "Count")
+
+ggplot(freq_tbl, aes(x = N_claims, y = Count)) +
+  geom_col(fill = "steelblue") +
+  labs(x = "Number of claims per year", y = "Number of policies") +
+  theme_minimal()
+```
+
+```{r eda-premium-density, fig.cap="Premium distribution."}
+# EDA: net premium density (right-skewed; capped at 1000 EUR for display)
+ggplot(dat, aes(x = Premium)) +
+  geom_density(fill = "steelblue", alpha = 0.5) + xlim(0, 1000) +
+  labs(x = "Net premium (EUR)", y = "Density") + theme_minimal()
+```
+
+```{r eda-severity-density, fig.cap="Severity distribution."}
+# EDA: severity among policies with at least one claim
+sev_data <- dat[!is.na(dat$Severity) & dat$Severity > 0, ]
+
+ggplot(sev_data, aes(x = Severity)) +
+  geom_density(fill = "tomato", alpha = 0.5) + xlim(0, 3000) +
+  labs(x = "Average cost per claim (EUR)", y = "Density") + theme_minimal()
+```
+
+```{r eda-freq-by-type, fig.cap="Mean frequency by vehicle type."}
+# EDA: mean annual claim count by vehicle type
+freq_by_type <- dat %>%
+  group_by(Type_risk) %>%
+  summarise(Mean_freq = mean(N_claims_year), N = n())
+
+ggplot(freq_by_type, aes(x = Type_risk, y = Mean_freq, fill = Type_risk)) +
+  geom_col() +
+  labs(x = "Vehicle type", y = "Mean claims per year") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r eda-freq-by-area, fig.cap="Mean frequency by area."}
+# EDA: mean frequency by rural vs urban area
+freq_by_area <- dat %>%
+  group_by(Area) %>%
+  summarise(Mean_freq = mean(N_claims_year), N = n())
+
+ggplot(freq_by_area, aes(x = Area, y = Mean_freq, fill = Area)) +
+  geom_col() +
+  labs(x = "Area", y = "Mean claims per year") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r eda-freq-by-fuel, fig.cap="Mean frequency by fuel type."}
+# EDA: mean frequency by fuel type (drop NA fuel first)
+freq_by_fuel <- dat %>%
+  filter(!is.na(Type_fuel)) %>%
+  group_by(Type_fuel) %>%
+  summarise(Mean_freq = mean(N_claims_year), N = n())
+
+ggplot(freq_by_fuel, aes(x = Type_fuel, y = Mean_freq, fill = Type_fuel)) +
+  geom_col() +
+  labs(x = "Fuel type", y = "Mean claims per year") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r eda-power-value, fig.cap="Power vs vehicle value by type of risk."}
+# EDA: power vs vehicle value (dataset paper Fig. 3); export PNG for LaTeX report
+p_pv <- ggplot(dat, aes(x = Power, y = Value_vehicle, colour = Type_risk)) +
+  geom_point(alpha = 0.1, size = 0.5) +
+  labs(x = "Power (HP)", y = "Vehicle value (EUR)",
+       colour = "Vehicle type") +
+  theme_minimal() +
+  theme(legend.text = element_text(size = 12),
+        legend.title = element_text(size = 13),
+        legend.key.size = unit(1.5, "lines")) +
+  guides(colour = guide_legend(override.aes = list(size = 4, alpha = 1)))
+print(p_pv)
+ggsave(file.path(fig_dir, "eda-power-value.png"), p_pv, width = 8, height = 5)
+```
+
+```{r eda-age, fig.cap="Driver age distribution."}
+# EDA: driver age at last renewal
+ggplot(dat, aes(x = Age)) +
+  geom_histogram(binwidth = 2, fill = "steelblue", colour = "white") +
+  labs(x = "Age (years)", y = "Count") + theme_minimal()
+```
+
+```{r eda-sev-value, fig.cap="Mean severity by vehicle value bucket."}
+sev_val <- dat %>%
+  filter(!is.na(Severity)) %>%
+  mutate(Value_bucket = cut(Value_vehicle,
+                            breaks = quantile(Value_vehicle, probs = seq(0, 1, 0.2),
+                                              na.rm = TRUE),
+                            include.lowest = TRUE)) %>%
+  group_by(Value_bucket) %>%
+  summarise(Mean_sev = mean(Severity), N = n(), .groups = "drop")
+ggplot(sev_val, aes(x = Value_bucket, y = Mean_sev)) +
+  geom_col(fill = "tomato") +
+  labs(x = "Vehicle value bucket", y = "Mean severity (EUR)") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Mean severity rises with vehicle value, consistent with higher repair and
+replacement costs for more valuable cars.
+
+```{r eda-sev-age, fig.cap="Mean severity by driver age bucket."}
+sev_age <- dat %>%
+  filter(!is.na(Severity)) %>%
+  mutate(Age_bucket = cut(Age, breaks = seq(18, 80, by = 5), include.lowest = TRUE)) %>%
+  group_by(Age_bucket) %>%
+  summarise(Mean_sev = mean(Severity), N = n(), .groups = "drop")
+ggplot(sev_age, aes(x = Age_bucket, y = Mean_sev)) +
+  geom_col(fill = "tomato") +
+  labs(x = "Age bucket (years)", y = "Mean severity (EUR)") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Severity varies by age band; vehicle value and driver age are key severity
+drivers explored further in the Gamma GLM.
+
+# Train / Test Split
+
+70/30 stratified split on claim occurrence using `initial_split()` from
+`rsample`.
+
+```{r train-test-split}
+library(tidymodels)
+
+dat$had_claim <- factor(dat$N_claims_year > 0)
+set.seed(42)
+data_split <- initial_split(dat, prop = 0.7, strata = had_claim)
+train <- training(data_split)
+test  <- testing(data_split)
+
+cat("Training:", nrow(train), "/ Test:", nrow(test), "\n")
+cat("Train claim rate:", round(mean(train$N_claims_year > 0) * 100, 2), "%\n")
+cat("Test  claim rate:", round(mean(test$N_claims_year > 0) * 100, 2), "%\n")
+```
+
+# GLM: Claim Frequency (Poisson)
+
+Claim counts are modelled with a Poisson GLM and log link (null → full →
+drop in deviance → reduced model). All frequency models use exposure-adjusted
+$E(N)$.
+
+```{r freq-covariates}
+covariates <- c("Type_risk", "Area", "Distribution_channel", "Payment",
+                "Second_driver", "Type_fuel", "Seniority",
+                "Policies_in_force", "Age", "Power", "Value_vehicle",
+                "Year_matriculation")
+
+train_freq <- train[, c("N_claims_year", "Exposure", covariates)]
+train_freq <- train_freq[complete.cases(train_freq), ]
+
+# Helper: align factor levels to training data (for model.matrix / predict)
+align_factors <- function(df, ref = train_freq) {
+  out <- df
+  for (v in covariates) {
+    if (is.factor(ref[[v]])) {
+      out[[v]] <- factor(out[[v]], levels = levels(ref[[v]]))
+    }
+  }
+  out
+}
+
+xgb_mm_formula <- as.formula(
+  paste("~", paste(covariates, collapse = " + "), "- 1")
+)
+make_xgb_matrix <- function(df) {
+  df <- align_factors(df)
+  model.matrix(xgb_mm_formula, data = df[, covariates, drop = FALSE])
+}
+
+align_xgb_cols <- function(mm, ref_cols) {
+  out <- matrix(0, nrow = nrow(mm), ncol = length(ref_cols))
+  colnames(out) <- ref_cols
+  common <- intersect(colnames(mm), ref_cols)
+  out[, common] <- mm[, common, drop = FALSE]
+  out
+}
+
+pred_freq_tree_EN <- function(tree, df) {
+  predict(tree, newdata = df) * df$Exposure
+}
+
+pred_freq_xgb <- function(model, df, ref_cols) {
+  mm <- align_xgb_cols(make_xgb_matrix(df), ref_cols)
+  dmat <- xgb.DMatrix(
+    data = mm,
+    base_margin = log(df$Exposure)
+  )
+  predict(model, dmat)
+}
+```
+
+## Step-by-step model building (deviance-drop approach)
+
+```{r freq-null}
+# Null model: intercept only, exposure as offset (not a covariate)
+freq_null <- glm(
+  N_claims_year ~ 1 + offset(log(Exposure)),
+  family = poisson(link = "log"),
+  data = train_freq
+)
+cat("Null deviance:", round(deviance(freq_null), 2),
+    "| AIC:", round(AIC(freq_null), 2), "\n")
+```
+
+```{r freq-full}
+# Full model: all a-priori rating variables + exposure offset
+freq_full <- glm(
+  N_claims_year ~ Type_risk + Area + Distribution_channel + Payment +
+    Second_driver + Type_fuel + Seniority + Policies_in_force + Age +
+    Power + Value_vehicle + Year_matriculation + offset(log(Exposure)),
+  family = poisson(link = "log"),
+  data = train_freq
+)
+anova(freq_null, freq_full, test = "Chisq")
+cat("Full deviance:", round(deviance(freq_full), 2),
+    "| AIC:", round(AIC(freq_full), 2), "\n")
+```
+
+```{r freq-drop1}
+# Drop-in-deviance: remove non-significant terms (backward, alpha = 0.05)
+freq_drop <- drop1(freq_full, test = "Chisq")
+knitr::kable(
+  as.data.frame(freq_drop),
+  digits = 4,
+  caption = "Frequency full model: drop1 (Chi-sq deviance contribution per term)"
+)
+
+freq_final <- freq_full
+repeat {
+  dr <- drop1(freq_final, test = "Chisq")
+  dr <- dr[!is.na(dr$`Pr(>Chi)`), , drop = FALSE]
+  if (nrow(dr) == 0) break
+  worst_p <- max(dr$`Pr(>Chi)`)
+  if (worst_p > 0.05) {
+    worst_term <- rownames(dr)[which.max(dr$`Pr(>Chi)`)]
+    freq_final <- update(freq_final, paste(". ~ . -", worst_term))
+  } else {
+    break
+  }
+}
+anova(freq_full, freq_final, test = "Chisq")
+cat("Final deviance:", round(deviance(freq_final), 2),
+    "| AIC:", round(AIC(freq_final), 2), "\n")
+```
+
+Only covariates with significant deviance contribution are retained in the
+final frequency model.
+
+```{r freq-final-summary}
+summary(freq_final)
+```
+
+```{r freq-tidy}
+# Rate ratios: exp(coefficient) = multiplicative effect on E(N) per unit exposure
+tidy(freq_final, exponentiate = TRUE, conf.int = TRUE) %>%
+  mutate(across(where(is.numeric), ~ round(., 4))) %>%
+  knitr::kable(caption = "Optimal frequency GLM: rate ratios")
+```
+
+## Overdispersion check
+
+For a Poisson distribution, **empirical mean equals empirical variance**.
+If the portfolio variance exceeds the mean, counts are overdispersed relative
+to Poisson and a quasi-Poisson or negative-binomial extension may be warranted.
+
+```{r freq-overdispersion}
+emp_mean <- mean(train_freq$N_claims_year)
+emp_var  <- var(train_freq$N_claims_year)
+cat("Empirical mean (N):     ", round(emp_mean, 4), "\n")
+cat("Empirical variance (N): ", round(emp_var, 4), "\n")
+cat("Variance / mean ratio:  ", round(emp_var / emp_mean, 4), "\n")
+cat("Residual deviance:    ", round(deviance(freq_final), 2), "\n")
+cat("Residual df:          ", freq_final$df.residual, "\n")
+pearson_phi <- sum(residuals(freq_final, type = "pearson")^2) /
+  freq_final$df.residual
+cat("Pearson dispersion:   ", round(pearson_phi, 4), "\n")
+```
+
+```{r freq-quasipoisson-check}
+freq_qp <- update(freq_final, family = quasipoisson())
+qp_drop <- drop1(freq_qp, test = "F")
+knitr::kable(
+  as.data.frame(qp_drop),
+  digits = 4,
+  caption = "Quasi-Poisson check on freq_final: F-test drop1"
+)
+```
+
+Quasi-Poisson ($\hat\phi \approx$ `r round(pearson_phi, 2)`) leaves term
+significance broadly unchanged; Poisson `freq_final` is retained.
+
+## Residual diagnostics
+
+```{r freq-residuals, fig.cap="Frequency GLM: residuals."}
+freq_diag <- data.frame(
+  Fitted   = fitted(freq_final),
+  Residual = residuals(freq_final, type = "deviance")
+)
+
+ggplot(freq_diag, aes(x = Fitted, y = Residual)) +
+  geom_point(alpha = 0.1, size = 0.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+  labs(x = "Fitted values", y = "Deviance residuals") + theme_minimal()
+
+ggsave(file.path(fig_dir, "freq-residuals.png"), width = 8, height = 5)
+```
+
+# GLM: Claim Severity (Gamma)
+
+Severity is modelled on policies with at least one claim. The same modelling
+story applies: **null** → **full** → **drop in deviance** → **optimal
+reduced model**. Severity is cost per claim (no exposure offset).
+
+```{r sev-data}
+train_sev <- train[train$N_claims_year > 0, ]
+train_sev$Severity <- train_sev$Cost_claims_year / train_sev$N_claims_year
+train_sev <- train_sev[, c("Severity", covariates)]
+train_sev <- train_sev[complete.cases(train_sev), ]
+train_sev <- train_sev[train_sev$Severity > 0, ]
+cat("Severity training set:", nrow(train_sev), "rows\n")
+```
+
+## Step-by-step model building (deviance-drop approach)
+
+```{r sev-null}
+sev_null <- glm(Severity ~ 1, family = Gamma(link = "log"), data = train_sev)
+cat("Null deviance:", round(deviance(sev_null), 2),
+    "| AIC:", round(AIC(sev_null), 2), "\n")
+```
+
+```{r sev-full}
+sev_full <- glm(
+  Severity ~ Type_risk + Area + Type_fuel + Power + Value_vehicle +
+    Year_matriculation + Distribution_channel + Payment + Second_driver +
+    Seniority + Policies_in_force + Age,
+  family = Gamma(link = "log"), data = train_sev
+)
+anova(sev_null, sev_full, test = "Chisq")
+cat("Full deviance:", round(deviance(sev_full), 2),
+    "| AIC:", round(AIC(sev_full), 2), "\n")
+```
+
+```{r sev-drop1}
+sev_drop <- drop1(sev_full, test = "F")
+knitr::kable(
+  as.data.frame(sev_drop),
+  digits = 4,
+  caption = "Severity full model: drop1 (F-test, Gamma dispersion estimated)"
+)
+
+sev_final <- sev_full
+repeat {
+  dr <- drop1(sev_final, test = "F")
+  dr <- dr[!is.na(dr$`Pr(>F)`), , drop = FALSE]
+  if (nrow(dr) == 0) break
+  worst_p <- max(dr$`Pr(>F)`)
+  if (worst_p > 0.05) {
+    worst_term <- rownames(dr)[which.max(dr$`Pr(>F)`)]
+    sev_final <- update(sev_final, paste(". ~ . -", worst_term))
+  } else {
+    break
+  }
+}
+anova(sev_full, sev_final, test = "F")
+cat("Final deviance:", round(deviance(sev_final), 2),
+    "| AIC:", round(AIC(sev_final), 2), "\n")
+cat("Retained terms:", paste(attr(terms(sev_final), "term.labels"), collapse = ", "), "\n")
+```
+
+```{r sev-summary}
+summary(sev_final)
+```
+
+```{r sev-tidy}
+tidy(sev_final, exponentiate = TRUE, conf.int = TRUE) %>%
+  mutate(across(where(is.numeric), ~ round(., 4))) %>%
+  knitr::kable(caption = "Optimal severity GLM: multiplicative effects (F-test selection)")
+```
+
+## Residual diagnostics
+
+```{r sev-residuals, fig.cap="Severity GLM: residuals."}
+sev_diag <- data.frame(
+  Fitted   = fitted(sev_final),
+  Residual = residuals(sev_final, type = "deviance")
+)
+
+ggplot(sev_diag, aes(x = Fitted, y = Residual)) +
+  geom_point(alpha = 0.2, size = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+  labs(x = "Fitted values", y = "Deviance residuals") + theme_minimal()
+
+ggsave(file.path(fig_dir, "sev-residuals.png"), width = 8, height = 5)
+```
+
+Illustrative risk profiles are presented after model comparison, once all
+pricing models have been fitted.
+
+# Tree-Based Models (rpart)
+
+## Frequency tree (Poisson deviance)
+
+```{r freq-tree-data}
+tree_covars <- c("Type_risk", "Area", "Distribution_channel", "Payment",
+                 "Second_driver", "Type_fuel", "Seniority",
+                 "Policies_in_force", "Age", "Power", "Value_vehicle",
+                 "Year_matriculation")
+
+train_tree <- train_freq[, c("N_claims_year", "Exposure", tree_covars)]
+```
+
+```{r freq-tree-grow}
+tree_form <- as.formula(paste(
+  "cbind(Exposure, N_claims_year) ~",
+  paste(tree_covars, collapse = " + ")
+))
+freq_tree_full <- rpart::rpart(
+  tree_form, data = train_tree, method = "poisson",
+  control = rpart::rpart.control(cp = 0.001, minsplit = 50, maxdepth = 10)
+)
+```
+
+```{r freq-tree-cp, fig.cap="CP selection via rpart internal CV."}
+# rpart internal cross-validated error vs complexity parameter cp
+rpart::plotcp(freq_tree_full)
+```
+
+```{r freq-tree-prune}
+# Prune to cp minimising xerror
+cp_table <- as.data.frame(freq_tree_full$cptable)
+opt_cp <- cp_table$CP[which.min(cp_table$xerror)]
+cat("Optimal cp:", opt_cp, "\n")
+freq_tree <- rpart::prune(freq_tree_full, cp = opt_cp)
+```
+
+```{r freq-tree-plot, fig.cap="Pruned frequency tree.", fig.width=14, fig.height=10, fig.align="center", out.width="100%"}
+# Readable tree diagram (rpart.plot); high-res PNG for LaTeX report
+library(rpart.plot)
+rpart.plot(
+  freq_tree,
+  type = 4, extra = 101, under = TRUE, fallen.leaves = TRUE,
+  nn = TRUE, cex = 0.85, box.palette = "GnYlRd",
+  shadow.col = "gray90", branch.lty = 1,
+  main = "Frequency tree (Poisson)"
+)
+png(file.path(fig_dir, "freq-tree-plot.png"), width = 2400, height = 1800, res = 120)
+rpart.plot(
+  freq_tree,
+  type = 4, extra = 101, under = TRUE, fallen.leaves = TRUE,
+  nn = TRUE, cex = 0.85, box.palette = "GnYlRd",
+  shadow.col = "gray90", branch.lty = 1,
+  main = "Frequency tree (Poisson)"
+)
+dev.off()
+```
+
+```{r freq-tree-importance, fig.cap="Variable importance (frequency tree)."}
+# Variable importance (Poisson deviance reduction)
+if (length(freq_tree$variable.importance) > 0) {
+  freq_imp <- data.frame(
+    Variable   = names(freq_tree$variable.importance),
+    Importance = as.numeric(freq_tree$variable.importance)
+  )
+  freq_imp <- freq_imp[order(-freq_imp$Importance), ]
+
+  p_imp <- ggplot(freq_imp, aes(x = reorder(Variable, Importance), y = Importance)) +
+    geom_col(fill = "steelblue") + coord_flip() +
+    labs(x = "", y = "Importance") + theme_minimal()
+  print(p_imp)
+  ggsave(file.path(fig_dir, "freq-tree-importance.png"), p_imp, width = 8, height = 5)
+}
+```
+
+# Gradient Boosted Trees (XGBoost)
+
+Raw `xgboost` API for frequency (exposure via `base_margin`); `tidymodels` for
+severity (`reg:gamma`).
+
+## Frequency: boosted Poisson model
+
+```{r gbm-freq-fit}
+x_train <- make_xgb_matrix(train_freq)
+xgb_colnames <- colnames(x_train)
+
+set.seed(42)
+dtrain <- xgb.DMatrix(
+  data = x_train,
+  label = train_freq$N_claims_year,
+  base_margin = log(train_freq$Exposure)
+)
+gbm_freq_xgb <- xgb.train(
+  data = dtrain,
+  nrounds = 200,
+  max_depth = 4,
+  eta = 0.1,
+  objective = "count:poisson",
+  verbose = 0
+)
+```
+
+## Severity: boosted Gamma model
+
+```{r gbm-sev-fit}
+set.seed(42)
+boost_sev_spec <- boost_tree(
+  trees = 200, tree_depth = 4, learn_rate = 0.1
+) %>%
+  set_mode("regression") %>%
+  set_engine("xgboost", objective = "reg:gamma", verbose = 0)
+
+gbm_sev_fit <- boost_sev_spec %>%
+  fit(Severity ~ ., data = train_sev)
+```
+
+## Variable importance (boosted trees)
+
+```{r gbm-freq-importance, fig.cap="Boosted frequency: variable importance."}
+freq_xgb_imp <- xgb.importance(model = gbm_freq_xgb, feature_names = xgb_colnames)
+freq_xgb_imp <- freq_xgb_imp[order(-freq_xgb_imp$Gain), ]
+p_gbm_freq <- ggplot(
+  head(freq_xgb_imp, 15),
+  aes(x = reorder(Feature, Gain), y = Gain)
+) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  labs(x = "", y = "Gain") + theme_minimal()
+print(p_gbm_freq)
+ggsave(file.path(fig_dir, "gbm-freq-importance.png"), p_gbm_freq, width = 8, height = 5)
+```
+
+```{r gbm-sev-importance, fig.cap="Boosted severity: variable importance."}
+library(vip)
+p_gbm_sev <- gbm_sev_fit %>% vip::vip(num_features = 15)
+print(p_gbm_sev)
+ggsave(file.path(fig_dir, "gbm-sev-importance.png"), p_gbm_sev, width = 8, height = 5)
+```
+
+# Model Comparison
+
+All frequency models predict exposure-adjusted $E(N)$; deviance, loss ratio,
+and Gini comparisons below are on a fair footing.
+
+```{r test-predictions}
+test_freq <- test[, c("N_claims_year", "Exposure", covariates)]
+test_freq <- test_freq[complete.cases(test_freq), ]
+
+test_sev <- test[test$N_claims_year > 0, ]
+test_sev$Severity <- test_sev$Cost_claims_year / test_sev$N_claims_year
+test_sev <- test_sev[, c("Severity", covariates)]
+test_sev <- test_sev[complete.cases(test_sev), ]
+test_sev <- test_sev[test_sev$Severity > 0, ]
+
+pred_freq_glm_train <- predict(freq_final, newdata = train_freq, type = "response")
+pred_freq_glm_test  <- predict(freq_final, newdata = test_freq,  type = "response")
+pred_sev_glm_train  <- predict(sev_final,  newdata = train_sev,  type = "response")
+pred_sev_glm_test   <- predict(sev_final,  newdata = test_sev,   type = "response")
+
+pred_freq_tree_train <- pred_freq_tree_EN(freq_tree, train_freq)
+pred_freq_tree_test  <- pred_freq_tree_EN(freq_tree, test_freq)
+
+pred_freq_gbm_train <- pred_freq_xgb(gbm_freq_xgb, train_freq, xgb_colnames)
+pred_freq_gbm_test  <- pred_freq_xgb(gbm_freq_xgb, test_freq,  xgb_colnames)
+
+pred_sev_gbm_train  <- predict(gbm_sev_fit, new_data = train_sev)$.pred
+pred_sev_gbm_test   <- predict(gbm_sev_fit, new_data = test_sev)$.pred
+```
+
+## Poisson deviance (frequency)
+
+```{r poisson-deviance-fn}
+# Poisson deviance function (goodness of fit for counts)
+poisson_deviance <- function(y, mu) {
+  contrib <- ifelse(y == 0, 2 * mu, 2 * (y * log(y / mu) - (y - mu)))
+  sum(contrib)
+}
+```
+
+```{r freq-deviance}
+# Frequency models: Poisson deviance train vs test
+freq_dev <- data.frame(
+  Model = c("GLM (Poisson)", "Tree (Poisson)", "Boosted (Poisson)"),
+  Train_deviance = c(
+    poisson_deviance(train_freq$N_claims_year, pred_freq_glm_train),
+    poisson_deviance(train_freq$N_claims_year, pred_freq_tree_train),
+    poisson_deviance(train_freq$N_claims_year, pred_freq_gbm_train)
+  ),
+  Test_deviance = c(
+    poisson_deviance(test_freq$N_claims_year, pred_freq_glm_test),
+    poisson_deviance(test_freq$N_claims_year, pred_freq_tree_test),
+    poisson_deviance(test_freq$N_claims_year, pred_freq_gbm_test)
+  )
+)
+freq_dev$Train_deviance <- round(freq_dev$Train_deviance, 2)
+freq_dev$Test_deviance  <- round(freq_dev$Test_deviance, 2)
+
+knitr::kable(freq_dev, caption = "Frequency: Poisson deviance (lower = better)")
+```
+
+Test Poisson deviance is lowest for the
+`r freq_dev$Model[which.min(freq_dev$Test_deviance)]`
+(`r min(freq_dev$Test_deviance)`).
+
+## Gamma deviance (severity)
+
+```{r gamma-deviance-fn}
+# Gamma deviance function for severity
+gamma_deviance <- function(y, mu) {
+  2 * sum(-log(y / mu) + (y - mu) / mu)
+}
+```
+
+```{r sev-deviance}
+# Severity: Gamma GLM vs boosted — deviance comparison
+sev_dev <- data.frame(
+  Model = c("GLM (Gamma)", "Boosted (Gamma)"),
+  Train_deviance = c(
+    gamma_deviance(train_sev$Severity, pred_sev_glm_train),
+    gamma_deviance(train_sev$Severity, pred_sev_gbm_train)
+  ),
+  Test_deviance = c(
+    gamma_deviance(test_sev$Severity, pred_sev_glm_test),
+    gamma_deviance(test_sev$Severity, pred_sev_gbm_test)
+  )
+)
+sev_dev$Train_deviance <- round(sev_dev$Train_deviance, 2)
+sev_dev$Test_deviance  <- round(sev_dev$Test_deviance, 2)
+
+knitr::kable(sev_dev, caption = "Severity: Gamma deviance (lower = better)")
+```
+
+Test Gamma deviance is lowest for
+`r sev_dev$Model[which.min(sev_dev$Test_deviance)]`
+(`r min(sev_dev$Test_deviance)`).
+
+## Loss ratio
+
+The **technical loss ratio** is observed losses divided by aggregate technical
+(pure) premium; values near **1** indicate aggregate calibration.
+
+```{r loss-ratio}
+compute_loss_ratios <- function(df, freq_pred, sev_pred) {
+  data.frame(
+    Observed_losses   = sum(df$Cost_claims_year),
+    Technical_premium = sum(freq_pred * sev_pred),
+    Loss_ratio = sum(df$Cost_claims_year) / sum(freq_pred * sev_pred)
+  )
+}
+
+add_pure_prem <- function(df) {
+  out <- df[complete.cases(df[, c(covariates, "Exposure", "Cost_claims_year")]), ]
+  out <- align_factors(out)
+  out$pred_freq_glm <- predict(freq_final, newdata = out, type = "response")
+  out$pred_sev_glm  <- predict(sev_final,  newdata = out, type = "response")
+  out$pred_pure_glm <- out$pred_freq_glm * out$pred_sev_glm
+
+  out$pred_freq_tree <- pred_freq_tree_EN(freq_tree, out)
+  out$pred_pure_tree <- out$pred_freq_tree * out$pred_sev_glm
+
+  out$pred_freq_gbm <- pred_freq_xgb(gbm_freq_xgb, out, xgb_colnames)
+  sev_df <- out[, covariates, drop = FALSE]
+  sev_df$Severity <- ifelse(out$N_claims_year > 0,
+                            out$Cost_claims_year / out$N_claims_year, 1)
+  out$pred_sev_gbm <- predict(gbm_sev_fit, new_data = sev_df)$.pred
+  out$pred_pure_gbm <- out$pred_freq_gbm * out$pred_sev_gbm
+  out
+}
+
+train_complete <- add_pure_prem(train)
+test_complete  <- add_pure_prem(test)
+
+lr_train <- data.frame(
+  Model = c("GLM", "Freq tree + GLM sev", "Boosted"),
+  Loss_ratio = c(
+    compute_loss_ratios(train_complete, train_complete$pred_freq_glm,
+                        train_complete$pred_sev_glm)$Loss_ratio,
+    compute_loss_ratios(train_complete, train_complete$pred_freq_tree,
+                        train_complete$pred_sev_glm)$Loss_ratio,
+    compute_loss_ratios(train_complete, train_complete$pred_freq_gbm,
+                        train_complete$pred_sev_gbm)$Loss_ratio
+  )
+)
+lr_test <- data.frame(
+  Model = c("GLM", "Freq tree + GLM sev", "Boosted"),
+  Loss_ratio = c(
+    compute_loss_ratios(test_complete, test_complete$pred_freq_glm,
+                        test_complete$pred_sev_glm)$Loss_ratio,
+    compute_loss_ratios(test_complete, test_complete$pred_freq_tree,
+                        test_complete$pred_sev_glm)$Loss_ratio,
+    compute_loss_ratios(test_complete, test_complete$pred_freq_gbm,
+                        test_complete$pred_sev_gbm)$Loss_ratio
+  )
+)
+lr_train$Loss_ratio <- round(lr_train$Loss_ratio, 4)
+lr_test$Loss_ratio  <- round(lr_test$Loss_ratio, 4)
+
+knitr::kable(lr_train, caption = "Technical loss ratio — training set (target ~ 1)")
+knitr::kable(lr_test,  caption = "Technical loss ratio — test set")
+
+# Flat table for LaTeX export (test GLM as primary reference)
+lr_table <- data.frame(
+  Metric = c("GLM (test)", "Freq tree + GLM sev (test)", "Boosted (test)"),
+  Value  = lr_test$Loss_ratio
+)
+```
+
+## Gini index
+
+```{r gini}
+gini_coef <- function(loss, score, exposure) {
+  ord <- order(score)
+  cl <- cumsum(loss[ord]) / sum(loss)
+  cx <- cumsum(exposure[ord]) / sum(exposure)
+  1 - sum((cx[-1] - cx[-length(cx)]) * (cl[-1] + cl[-length(cl)]))
+}
+
+gini_glm  <- gini_coef(test_complete$Cost_claims_year,
+                       test_complete$pred_pure_glm,
+                       test_complete$Exposure)
+gini_tree <- gini_coef(test_complete$Cost_claims_year,
+                       test_complete$pred_pure_tree,
+                       test_complete$Exposure)
+gini_gbm  <- gini_coef(test_complete$Cost_claims_year,
+                       test_complete$pred_pure_gbm,
+                       test_complete$Exposure)
+
+gini_tbl <- data.frame(
+  Model = c("GLM", "Freq tree + GLM sev", "Boosted"),
+  Gini  = round(c(gini_glm, gini_tree, gini_gbm), 4)
+)
+knitr::kable(gini_tbl, caption = "Gini index on test set (higher = better differentiation)")
+```
+
+On the test set, the highest Gini is
+`r gini_tbl$Model[which.max(gini_tbl$Gini)]`
+(`r max(gini_tbl$Gini)`).
+
+# Risk Profiles (Low / Medium / High)
+
+Four illustrative profiles are evaluated at `Exposure = 1`. For each,
+$E(N)$ is predicted from GLM, tree, and boosted frequency models; $E(S)$ from
+GLM and boosted severity; three pipelines combine frequency and severity.
+
+```{r risk-profiles}
+profiles <- data.frame(
+  Profile              = c("Low risk", "Medium risk", "High risk", "Pascal"),
+  Type_risk            = factor(c("Passenger car", "Passenger car", "Motorbike",
+                                  "Passenger car"),
+                                levels = levels(train$Type_risk)),
+  Area                 = factor(c("Rural", "Rural", "Urban", "Urban"),
+                                levels = levels(train$Area)),
+  Distribution_channel = factor(c("Agent", "Agent", "Broker", "Agent"),
+                                levels = levels(train$Distribution_channel)),
+  Payment              = factor(c("Annual", "Annual", "Half-yearly", "Annual"),
+                                levels = levels(train$Payment)),
+  Second_driver        = factor(c("No", "No", "Yes", "No"),
+                                levels = levels(train$Second_driver)),
+  Type_fuel            = factor(c("Diesel", "Petrol", "Petrol", "Petrol"),
+                                levels = levels(train$Type_fuel)),
+  Seniority            = c(15, 7, 2, 2),
+  Policies_in_force    = c(2, 1, 1, 1),
+  Age                  = c(55, 40, 22, 24),
+  Power                = c(70, 100, 130, 231),
+  Value_vehicle        = c(8000, 15000, 20000, 9500),
+  Year_matriculation   = c(2010, 2015, 2018, 2007),
+  Exposure             = 1
+)
+profiles <- align_factors(profiles)
+
+profiles$E_N_glm   <- predict(freq_final, newdata = profiles, type = "response")
+profiles$E_N_tree  <- pred_freq_tree_EN(freq_tree, profiles)
+profiles$E_N_boost <- pred_freq_xgb(gbm_freq_xgb, profiles, xgb_colnames)
+
+profiles$E_S_glm   <- predict(sev_final, newdata = profiles, type = "response")
+profiles$E_S_boost <- predict(gbm_sev_fit, new_data = profiles)$.pred
+
+profiles$PP_glm     <- profiles$E_N_glm   * profiles$E_S_glm
+profiles$PP_treeGLM <- profiles$E_N_tree  * profiles$E_S_glm
+profiles$PP_boost   <- profiles$E_N_boost * profiles$E_S_boost
+
+profiles$Exp_freq     <- profiles$E_N_glm
+profiles$Exp_severity <- profiles$E_S_glm
+profiles$Pure_premium <- profiles$PP_glm
+
+knitr::kable(
+  profiles[, c("Profile", "Type_risk", "Area", "Age", "Power",
+               "E_N_glm", "E_N_tree", "E_N_boost",
+               "E_S_glm", "E_S_boost",
+               "PP_glm", "PP_treeGLM", "PP_boost")],
+  digits = 4,
+  col.names = c("Profile", "Vehicle", "Area", "Age", "Power (HP)",
+                "E(N) GLM", "E(N) Tree", "E(N) Boost",
+                "E(S) GLM", "E(S) Boost",
+                "PP GLM", "PP Freq tree + GLM sev", "PP Boost"),
+  caption = "Risk profiles: three frequency predictions, two severity predictions, three pricing pipelines (Exposure = 1)"
+)
+```
+
+**Interpretation.** High-risk vs low-risk GLM pure premiums differ by roughly
+`r round(profiles$PP_glm[3] / profiles$PP_glm[1], 1)`× (Freq tree + GLM sev:
+`r round(profiles$PP_treeGLM[3] / profiles$PP_treeGLM[1], 1)`×; Boosted:
+`r round(profiles$PP_boost[3] / profiles$PP_boost[1], 1)`×). The Pascal profile
+is `r round(profiles$PP_glm[4] / profiles$PP_glm[2], 2)`× the medium-risk GLM
+premium (`r round(profiles$PP_treeGLM[4] / profiles$PP_treeGLM[2], 2)`× hybrid;
+`r round(profiles$PP_boost[4] / profiles$PP_boost[2], 2)`× boosted).
+
+# Summary
+
+```{r final-summary}
+summary_row <- function(df, label, freq_col, sev_col, pure_col) {
+  data.frame(
+    Split = label,
+    Mean_E_N_pred    = mean(df[[freq_col]]),
+    Mean_N_obs       = mean(df$N_claims_year),
+    Mean_E_Sev_pred  = mean(df[[sev_col]], na.rm = TRUE),
+    Mean_Sev_obs     = mean(
+      ifelse(df$N_claims_year > 0,
+             df$Cost_claims_year / df$N_claims_year, NA),
+      na.rm = TRUE
+    ),
+    Total_technical_premium = sum(df[[pure_col]]),
+    Total_observed_losses   = sum(df$Cost_claims_year),
+    Loss_ratio = sum(df$Cost_claims_year) / sum(df[[pure_col]]),
+    stringsAsFactors = FALSE
+  )
+}
+
+summary_glm <- rbind(
+  summary_row(train_complete, "Train", "pred_freq_glm", "pred_sev_glm", "pred_pure_glm"),
+  summary_row(test_complete,  "Test",  "pred_freq_glm", "pred_sev_glm", "pred_pure_glm")
+)
+summary_glm[, -1] <- round(summary_glm[, -1], 4)
+
+knitr::kable(
+  summary_glm,
+  col.names = c("Split", "Mean E(N)", "Mean N obs", "Mean E(Sev)",
+                "Mean Sev obs", "Total tech. prem.", "Total losses", "LR"),
+  caption = "GLM pricing summary: frequency, severity, pure premium, loss ratio"
+)
+
+paired_cal_ttest <- function(df, split_label) {
+  freq_tt <- broom::tidy(
+    t.test(df$pred_freq_glm, df$N_claims_year, paired = TRUE)
+  )
+
+  cl <- df$N_claims_year > 0
+  sev_obs <- df$Cost_claims_year[cl] / df$N_claims_year[cl]
+  sev_pred <- df$pred_sev_glm[cl]
+  sev_tt <- broom::tidy(t.test(sev_pred, sev_obs, paired = TRUE))
+
+  data.frame(
+    Split = split_label,
+    Comparison = c("E(N) vs N obs", "E(Sev) vs Sev obs"),
+    Mean_pred = c(mean(df$pred_freq_glm), mean(sev_pred)),
+    Mean_obs  = c(mean(df$N_claims_year), mean(sev_obs)),
+    Mean_diff = c(freq_tt$estimate, sev_tt$estimate),
+    p_value   = c(freq_tt$p.value, sev_tt$p.value),
+    stringsAsFactors = FALSE
+  )
+}
+
+cal_tests <- rbind(
+  paired_cal_ttest(train_complete, "Train"),
+  paired_cal_ttest(test_complete,  "Test")
+)
+cal_tests$p_value <- round(cal_tests$p_value, 4)
+cal_tests[, c("Mean_pred", "Mean_obs", "Mean_diff")] <-
+  round(cal_tests[, c("Mean_pred", "Mean_obs", "Mean_diff")], 4)
+
+knitr::kable(cal_tests, caption = "Paired t-tests: predicted vs observed means (GLM)")
+```
+
+Non-significant $p$-values indicate no evidence that predicted and observed
+means differ at the 5% level. Severity comparisons use claimant policies only
+(`N_claims_year > 0`).
+
+**Closing remarks.** Pure premium is modelled as $E(N) \times E(S)$ under
+frequency–severity independence. Test technical loss ratios are
+`r round(lr_test$Loss_ratio[1], 3)` (GLM),
+`r round(lr_test$Loss_ratio[2], 3)` (`r lr_test$Model[2]`),
+and `r round(lr_test$Loss_ratio[3], 3)` (Boosted).
+
+```{r save-results, include=FALSE}
+
+write_glm_coef_tex <- function(model, outfile, caption) {
+  tab <- tidy(model, exponentiate = TRUE, conf.int = TRUE)
+  tab$term <- gsub("_", "\\_", tab$term, fixed = TRUE)
+  tab$p.value <- ifelse(tab$p.value < 0.001, "$<$0.001",
+                        sprintf("%.3f", tab$p.value))
+
+  fmt_num <- function(x) {
+    ifelse(is.na(x), "---",
+           ifelse(abs(x) < 1e-4 | abs(x) >= 1e4,
+                  formatC(x, format = "e", digits = 2),
+                  sprintf("%.4f", x)))
+  }
+
+  lines <- c(
+    "% Auto-generated -- do not edit by hand",
+    "\\begin{table}[htbp]",
+    "  \\centering",
+    paste0("  \\caption{", caption, "}"),
+    "  \\footnotesize",
+    "  \\begin{tabular}{lrrrr}",
+    "    \\toprule",
+    "    Term & Estimate & 2.5\\% & 97.5\\% & $p$-value \\\\",
+    "    \\midrule"
+  )
+  for (i in seq_len(nrow(tab))) {
+    lines <- c(lines, sprintf(
+      "    %s & %s & %s & %s & %s \\\\",
+      tab$term[i],
+      fmt_num(tab$estimate[i]),
+      fmt_num(tab$conf.low[i]),
+      fmt_num(tab$conf.high[i]),
+      tab$p.value[i]
+    ))
+  }
+  lines <- c(lines,
+    "    \\bottomrule",
+    "  \\end{tabular}",
+    "\\end{table}"
+  )
+  writeLines(lines, outfile)
+}
+
+write_glm_coef_tex(
+  freq_final,
+  file.path(results_dir, "freq_coef.tex"),
+  "Poisson GLM (frequency): exponentiated coefficients (rate ratios) with 95\\% CI."
+)
+write_glm_coef_tex(
+  sev_final,
+  file.path(results_dir, "sev_coef.tex"),
+  "Gamma GLM (severity): exponentiated coefficients with 95\\% CI."
+)
+
+claim_rate <- mean(dat$N_claims_year > 0) * 100
+train_claim_rate <- mean(train$N_claims_year > 0) * 100
+test_claim_rate <- mean(test$N_claims_year > 0) * 100
+
+sink(file.path(results_dir, "results.tex"))
+cat("% Auto-generated numeric results -- do not edit by hand\n")
+cat(sprintf("\\newcommand{\\freqDevGLMtrain}{%.2f}\n", freq_dev$Train_deviance[1]))
+cat(sprintf("\\newcommand{\\freqDevGLMtest}{%.2f}\n", freq_dev$Test_deviance[1]))
+cat(sprintf("\\newcommand{\\freqDevTreetrain}{%.2f}\n", freq_dev$Train_deviance[2]))
+cat(sprintf("\\newcommand{\\freqDevTreetest}{%.2f}\n", freq_dev$Test_deviance[2]))
+cat(sprintf("\\newcommand{\\freqDevBoosttrain}{%.2f}\n", freq_dev$Train_deviance[3]))
+cat(sprintf("\\newcommand{\\freqDevBoosttest}{%.2f}\n", freq_dev$Test_deviance[3]))
+cat(sprintf("\\newcommand{\\sevDevGLMtrain}{%.2f}\n", sev_dev$Train_deviance[1]))
+cat(sprintf("\\newcommand{\\sevDevGLMtest}{%.2f}\n", sev_dev$Test_deviance[1]))
+cat(sprintf("\\newcommand{\\sevDevBoosttrain}{%.2f}\n", sev_dev$Train_deviance[2]))
+cat(sprintf("\\newcommand{\\sevDevBoosttest}{%.2f}\n", sev_dev$Test_deviance[2]))
+cat(sprintf("\\newcommand{\\lrActual}{%.4f}\n", lr_test$Loss_ratio[1]))
+cat(sprintf("\\newcommand{\\lrGLM}{%.4f}\n", lr_test$Loss_ratio[1]))
+cat(sprintf("\\newcommand{\\lrTree}{%.4f}\n", lr_test$Loss_ratio[2]))
+cat(sprintf("\\newcommand{\\lrBoost}{%.4f}\n", lr_test$Loss_ratio[3]))
+cat(sprintf("\\newcommand{\\nObs}{%d}\n", nrow(dat)))
+cat(sprintf("\\newcommand{\\nTrain}{%d}\n", nrow(train)))
+cat(sprintf("\\newcommand{\\nTest}{%d}\n", nrow(test)))
+cat(sprintf("\\newcommand{\\meanFreq}{%.4f}\n", mean(dat$N_claims_year)))
+cat(sprintf("\\newcommand{\\meanSev}{%.2f}\n", mean(sev_data$Severity)))
+cat(sprintf("\\newcommand{\\overdispersion}{%.4f}\n", pearson_phi))
+cat(sprintf("\\newcommand{\\freqResidDev}{%.2f}\n", deviance(freq_final)))
+cat(sprintf("\\newcommand{\\freqResidDf}{%d}\n", freq_final$df.residual))
+cat(sprintf("\\newcommand{\\claimRate}{%.2f}\n", claim_rate))
+cat(sprintf("\\newcommand{\\trainClaimRate}{%.2f}\n", train_claim_rate))
+cat(sprintf("\\newcommand{\\testClaimRate}{%.2f}\n", test_claim_rate))
+cat(sprintf("\\newcommand{\\nSevTrain}{%d}\n", nrow(train_sev)))
+cat(sprintf("\\newcommand{\\optCpFreq}{%.5f}\n", opt_cp))
+cat("% Gini index (test)\n")
+cat(sprintf("\\newcommand{\\giniGLM}{%.4f}\n", gini_glm))
+cat(sprintf("\\newcommand{\\giniTree}{%.4f}\n", gini_tree))
+cat(sprintf("\\newcommand{\\giniBoost}{%.4f}\n", gini_gbm))
+cat("% Risk profiles\n")
+cat(sprintf("\\newcommand{\\profileLowFreq}{%.4f}\n", profiles$Exp_freq[1]))
+cat(sprintf("\\newcommand{\\profileLowSev}{%.2f}\n", profiles$Exp_severity[1]))
+cat(sprintf("\\newcommand{\\profileLowPP}{%.2f}\n", profiles$Pure_premium[1]))
+cat(sprintf("\\newcommand{\\profileMedFreq}{%.4f}\n", profiles$Exp_freq[2]))
+cat(sprintf("\\newcommand{\\profileMedSev}{%.2f}\n", profiles$Exp_severity[2]))
+cat(sprintf("\\newcommand{\\profileMedPP}{%.2f}\n", profiles$Pure_premium[2]))
+cat(sprintf("\\newcommand{\\profileHighFreq}{%.4f}\n", profiles$Exp_freq[3]))
+cat(sprintf("\\newcommand{\\profileHighSev}{%.2f}\n", profiles$Exp_severity[3]))
+cat(sprintf("\\newcommand{\\profileHighPP}{%.2f}\n", profiles$Pure_premium[3]))
+cat(sprintf("\\newcommand{\\profilePascalFreq}{%.4f}\n", profiles$Exp_freq[4]))
+cat(sprintf("\\newcommand{\\profilePascalSev}{%.2f}\n", profiles$Exp_severity[4]))
+cat(sprintf("\\newcommand{\\profilePascalPP}{%.2f}\n", profiles$Pure_premium[4]))
+sink()
+```

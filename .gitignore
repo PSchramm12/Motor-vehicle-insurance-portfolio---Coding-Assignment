@@ -1,0 +1,24 @@
+# R / analysis artefacts
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/
+analysis/_knit_log.txt
+analysis/temp_purl.R
+test.R
+
+# LaTeX / report (excluded from GitHub)
+Report/
+
+# Markdown sources / assignment / slides
+*.md
+src/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+*.swp
+*.swo
+*~
+.cursor/
